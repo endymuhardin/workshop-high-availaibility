@@ -19,13 +19,13 @@ done
 
 echo "Primary is ready. Setting up replica..."
 
-# Remove existing data directory if it exists
-if [ -d "$PGDATA" ] && [ "$(ls -A $PGDATA)" ]; then
-    echo "Data directory not empty, assuming already configured"
+# Check if this is already a replica (has standby.signal)
+if [ -f "$PGDATA/standby.signal" ]; then
+    echo "Already configured as replica, skipping setup"
     exit 0
 fi
 
-# Create base backup from primary
+# Remove existing data directory and create base backup from primary
 echo "Creating base backup from primary..."
 rm -rf $PGDATA/*
 
@@ -38,7 +38,6 @@ PGPASSWORD=postgres pg_basebackup \
     -W \
     -R \
     -X stream \
-    -C \
     -S $REPLICA_SLOT
 
 # Create standby.signal file
