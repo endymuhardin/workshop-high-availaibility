@@ -4,6 +4,27 @@ Demonstrasi end-to-end yang menggabungkan semua layer HA: Load Balancer, Applica
 
 > 📖 **Documentation:** Untuk copy-paste commands & demo praktis, lihat **[QUICKSTART.md](QUICKSTART.md)**
 
+## Daftar Isi
+
+- [Prerequisites](#prerequisites)
+- [Arsitektur](#arsitektur)
+- [Konsep HA yang Didemonstrasikan](#konsep-ha-yang-didemonstrasikan)
+- [Implementation Details](#implementation-details)
+- [Konfigurasi Load Balancer (HAProxy)](#konfigurasi-load-balancer-haproxy)
+- [Konfigurasi Keepalived (VRRP Failover)](#konfigurasi-keepalived-vrrp-failover)
+- [Konfigurasi pg_auto_failover](#konfigurasi-pg_auto_failover)
+- [Konfigurasi Application](#konfigurasi-application)
+- [Konfigurasi External Access (Nginx Proxy)](#konfigurasi-external-access-nginx-proxy)
+- [Mekanisme Automatic Failover](#mekanisme-automatic-failover)
+- [PostgreSQL Client Access](#postgresql-client-access)
+- [Production Considerations](#production-considerations)
+- [Perbandingan dengan Demo 2](#perbandingan-dengan-demo-2)
+- [Mengapa Tidak Menggunakan DRBD/Pacemaker/Corosync](#mengapa-tidak-menggunakan-drbdpacemakercorosync)
+- [Langkah Selanjutnya](#langkah-selanjutnya)
+- [Referensi](#referensi)
+
+---
+
 ## Prerequisites
 
 ### Building Custom PostgreSQL 17 Image
@@ -1085,6 +1106,372 @@ PostgreSQL (max_connections = 100)
 - SLA requirements (uptime, RTO)
 - Multiple replicas
 - Integration dengan load balancer
+
+---
+
+## Mengapa Tidak Menggunakan DRBD/Pacemaker/Corosync
+
+Demo ini sengaja **tidak** menggunakan DRBD, Pacemaker, atau Corosync karena teknologi tersebut tidak sesuai untuk arsitektur modern containerized yang mengandalkan PostgreSQL streaming replication.
+
+### DRBD (Distributed Replicated Block Device)
+
+**Mengapa tidak digunakan:**
+
+**1. Menghilangkan Read Scalability**
+
+DRBD menggunakan model active/passive di level block device, yang artinya:
+
+```mermaid
+graph LR
+    A[Primary Node] -->|Block Replication| B[Secondary Node]
+    A -->|PostgreSQL RUNNING| C[Can Serve Traffic]
+    B -->|PostgreSQL STOPPED| D[Cannot Serve Traffic]
+
+    style A fill:#9f9,stroke:#333,stroke-width:2px,color:#000
+    style B fill:#fcc,stroke:#333,stroke-width:2px,color:#000
+    style D fill:#f99,stroke:#333,stroke-width:2px,color:#000
+```
+
+**Dampak:**
+- Replica tidak bisa serve read queries (DRBD secondary tidak bisa diakses)
+- Wasted resources: secondary node menganggur
+- Load balancing impossible: HAProxy hanya punya satu target untuk reads
+
+**Arsitektur streaming replication saat ini:**
+
+```mermaid
+graph LR
+    A[Primary Node] -->|WAL Stream| B[Replica Node]
+    A -->|Read/Write| C[Serve Traffic]
+    B -->|Read Only| D[Serve Traffic]
+
+    style A fill:#9f9,stroke:#333,stroke-width:2px,color:#000
+    style B fill:#9cf,stroke:#333,stroke-width:2px,color:#000
+    style C fill:#9f9,stroke:#333,stroke-width:2px,color:#000
+    style D fill:#9cf,stroke:#333,stroke-width:2px,color:#000
+```
+
+**Keuntungan:**
+- Kedua node aktif serve read traffic
+- HAProxy load balance reads ke primary dan replica
+- Resource utilization optimal
+
+**2. Inkompatibel dengan Docker Volumes**
+
+DRBD memerlukan:
+- Kernel module (`modprobe drbd`)
+- Raw block devices (`/dev/sdb`, `/dev/sdc`)
+- Privileged containers dengan `CAP_SYS_ADMIN`
+- Direct network access untuk DRBD protocol
+
+**Setup complexity:**
+```yaml
+postgres-primary:
+  privileged: true
+  cap_add:
+    - SYS_ADMIN
+    - SYS_MODULE
+  devices:
+    - /dev/drbd0:/dev/drbd0
+  volumes:
+    - /dev/sdb:/dev/sdb  # Raw block device mount
+```
+
+**Docker volumes saat ini:**
+```yaml
+volumes:
+  pg-primary-data:    # Docker-managed, portable
+  pg-replica1-data:   # Independent storage
+```
+
+**3. Menghancurkan pg_auto_failover Logic**
+
+pg_auto_failover mengharapkan:
+- Kedua PostgreSQL nodes running
+- Streaming replication active
+- WAL-based state tracking
+
+DRBD breaks this:
+- Secondary node: PostgreSQL stopped (karena DRBD secondary read-only)
+- No streaming replication (DRBD handles replication)
+- pg_auto_failover state machine tidak bisa monitor replica
+
+**4. Synchronous Overhead Tanpa Benefit**
+
+**DRBD Protocol C (synchronous):**
+```
+Application → PostgreSQL → Write disk → Wait DRBD network ACK → Return
+Latency: +10-50ms per write
+```
+
+**PostgreSQL synchronous replication (opsional):**
+```
+Application → PostgreSQL → WAL write → Replica apply WAL → Return
+Latency: +10-50ms per write
+Benefit: Replica immediately available for reads
+```
+
+Jika memerlukan zero data loss, cukup enable synchronous replication:
+```sql
+ALTER SYSTEM SET synchronous_standby_names = 'postgres-replica1';
+SELECT pg_reload_conf();
+```
+
+**Kapan DRBD Appropriate:**
+
+DRBD cocok untuk:
+- Active/passive single-instance databases (MySQL 5.x tanpa Group Replication)
+- Shared storage services (NFS server, GFS2, OCFS2)
+- Bare metal servers dengan shared SAN/iSCSI
+- Legacy applications tanpa native clustering
+
+DRBD **tidak cocok** untuk:
+- PostgreSQL dengan streaming replication
+- Containerized workloads
+- Scenarios yang butuh read scalability
+- Cloud/modern environments
+
+---
+
+### Pacemaker/Corosync
+
+**Mengapa tidak digunakan:**
+
+**1. Keepalived Sudah Cukup untuk VIP Management**
+
+Pacemaker/Corosync menyediakan cluster resource management, tapi untuk use case ini overkill.
+
+**Perbandingan:**
+
+| Aspek | Keepalived VRRP | Pacemaker/Corosync |
+|-------|-----------------|-------------------|
+| **Setup Complexity** | Config file sederhana | CIB XML, crm shell, pcs commands |
+| **VIP Failover Time** | <5 detik | 5-10 detik |
+| **Split-brain Protection** | VRRP protocol | Quorum + Fencing/STONITH |
+| **Learning Curve** | Low | Steep |
+| **Dependencies** | None | Corosync transport layer |
+| **Container-friendly** | ✅ Yes | ⚠️ Possible but awkward |
+| **Use Case Fit** | Perfect untuk 2-node VIP | Overkill untuk simple VIP |
+
+**Keepalived configuration (demo ini):**
+```conf
+vrrp_instance VI_1 {
+    state MASTER
+    priority 100
+    virtual_ipaddress {
+        172.30.0.100
+    }
+    track_script {
+        check_haproxy
+    }
+}
+```
+
+**Pacemaker equivalent:**
+```bash
+pcs resource create vip IPaddr2 ip=172.30.0.100 cidr_netmask=16 \
+    op monitor interval=30s
+pcs resource create haproxy systemd:haproxy \
+    op monitor interval=30s
+pcs constraint colocation add haproxy with vip INFINITY
+pcs constraint order vip then haproxy
+```
+
+Complexity increase untuk result yang sama.
+
+**2. Docker Compose Sudah Handle Orchestration**
+
+Pacemaker mengelola resource dependencies dan startup order, tapi Docker Compose sudah handle ini:
+
+```yaml
+# docker-compose.yml
+app1:
+  depends_on:
+    db-migrate:
+      condition: service_completed_successfully
+  healthcheck:
+    test: ["CMD", "wget", "--spider", "http://localhost:5000/health"]
+```
+
+**Pacemaker approach (unnecessary):**
+```bash
+pcs resource create app1 ocf:heartbeat:docker \
+    image=app1 \
+    op monitor interval=30s
+
+pcs constraint order db-migrate then app1
+```
+
+**3. pg_auto_failover Sudah Handle Database Clustering**
+
+Pacemaker sering digunakan untuk manage PostgreSQL failover, tapi pg_auto_failover lebih baik:
+
+| Aspek | pg_auto_failover | Pacemaker + PostgreSQL RA |
+|-------|------------------|--------------------------|
+| **PostgreSQL-aware** | ✅ Native integration | ⚠️ Generic resource agent |
+| **Automatic rejoin** | ✅ pg_rewind automatic | ❌ Manual intervention |
+| **State tracking** | ✅ Monitor database | ⚠️ Process-level only |
+| **Replication lag monitoring** | ✅ Built-in | ❌ External monitoring needed |
+| **Promotion logic** | ✅ Smart (checks lag, quorum) | ⚠️ Simple (primary down = promote) |
+
+**4. Tidak Butuh Multi-Node Quorum**
+
+Pacemaker/Corosync shine dalam 3+ node clusters dengan quorum voting:
+
+```mermaid
+graph TB
+    subgraph "Pacemaker 3-Node Cluster"
+        N1[Node 1<br/>Vote: 1]
+        N2[Node 2<br/>Vote: 1]
+        N3[Node 3<br/>Vote: 1]
+        Q[Quorum: 2/3]
+    end
+
+    subgraph "Demo 3: 2-Node Setup"
+        H1[HAProxy 1<br/>Master]
+        H2[HAProxy 2<br/>Backup]
+        V[VIP: Keepalived VRRP]
+    end
+
+    N1 -.->|Vote| Q
+    N2 -.->|Vote| Q
+    N3 -.->|Vote| Q
+
+    H1 -->|Active| V
+    H2 -.->|Standby| V
+
+    style Q fill:#fcf,stroke:#333,stroke-width:2px,color:#000
+    style V fill:#ff6,stroke:#333,stroke-width:2px,color:#000
+```
+
+Demo ini hanya 2-node HAProxy, VRRP simple majority sudah cukup.
+
+**Kapan Pacemaker/Corosync Appropriate:**
+
+Pacemaker/Corosync cocok untuk:
+- **Bare metal / VM clustering**: 3+ nodes dengan quorum requirements
+- **Shared storage dengan fencing**: SAN/iSCSI LUNs perlu STONITH protection
+- **Legacy applications**: Services tanpa native HA (Samba, custom apps)
+- **Complex resource dependencies**: Multi-tier apps dengan strict ordering
+- **Geographic HA**: Cross-datacenter dengan quorum device
+
+Pacemaker/Corosync **tidak cocok** untuk:
+- **Container orchestration**: Kubernetes/Docker Swarm lebih appropriate
+- **Cloud environments**: Managed services (RDS, Cloud SQL) lebih baik
+- **Simple VIP failover**: Keepalived lebih simple dan cukup
+- **PostgreSQL HA**: pg_auto_failover/Patroni lebih PostgreSQL-aware
+
+---
+
+### Perbandingan Stack
+
+**Arsitektur Demo 3 (Current - Optimal):**
+
+```mermaid
+graph TB
+    subgraph "Load Balancer HA"
+        K[Keepalived VRRP]
+        H1[HAProxy 1]
+        H2[HAProxy 2]
+    end
+
+    subgraph "Application Layer"
+        A1[Flask App 1]
+        A2[Flask App 2]
+    end
+
+    subgraph "Database HA"
+        PG[pg_auto_failover]
+        P1[PostgreSQL Primary]
+        P2[PostgreSQL Replica]
+    end
+
+    K -.->|Manage VIP| H1
+    K -.->|Manage VIP| H2
+    H1 -->|Load Balance| A1
+    H1 -->|Load Balance| A2
+    PG -->|Monitor| P1
+    PG -->|Monitor| P2
+    P1 -->|Stream WAL| P2
+
+    style K fill:#ff6,stroke:#333,stroke-width:2px,color:#000
+    style PG fill:#fcf,stroke:#333,stroke-width:2px,color:#000
+```
+
+**Characteristics:**
+- Simple, purpose-built tools
+- Container-native
+- PostgreSQL-aware
+- Read scalability enabled
+- Low operational overhead
+
+**Hypothetical Stack dengan DRBD/Pacemaker (Not Used):**
+
+```mermaid
+graph TB
+    subgraph "Cluster Manager"
+        P[Pacemaker/Corosync]
+    end
+
+    subgraph "Load Balancer HA"
+        K[Keepalived VRRP]
+        H1[HAProxy 1]
+        H2[HAProxy 2]
+    end
+
+    subgraph "Block Replication"
+        D[DRBD]
+        B1[Block Device 1]
+        B2[Block Device 2]
+    end
+
+    subgraph "Database Layer"
+        P1[PostgreSQL Primary<br/>RUNNING]
+        P2[PostgreSQL Secondary<br/>STOPPED]
+    end
+
+    P -->|Manage| K
+    P -->|Manage| H1
+    P -->|Manage| H2
+    P -->|Manage| D
+    D -->|Replicate| B1
+    D -->|Replicate| B2
+    P1 -->|Mount| B1
+    P2 -.->|Blocked| B2
+
+    style P fill:#f99,stroke:#333,stroke-width:3px,color:#000
+    style D fill:#f99,stroke:#333,stroke-width:3px,color:#000
+    style P2 fill:#fcc,stroke:#333,stroke-dasharray: 5 5,color:#000
+```
+
+**Problems:**
+- Unnecessary complexity (Pacemaker manages what's already managed)
+- Active/passive database (replica unusable for reads)
+- DRBD overhead without benefit
+- Incompatible with Docker volumes
+- Steep learning curve
+- No functional advantage
+
+---
+
+### Decision Matrix
+
+| Requirement | Solution in Demo 3 | DRBD/Pacemaker Alternative | Verdict |
+|-------------|-------------------|---------------------------|---------|
+| **VIP Failover** | Keepalived VRRP | Pacemaker IPaddr2 resource | Keepalived simpler, sufficient |
+| **Database Failover** | pg_auto_failover | Pacemaker + PostgreSQL RA | pg_auto_failover more PostgreSQL-aware |
+| **Read Scalability** | Streaming replication | ❌ Not possible with DRBD | Current solution superior |
+| **Container-friendly** | ✅ Docker volumes | ❌ Requires privileged + raw devices | Current solution native |
+| **Operational Complexity** | Low (config files) | High (CIB, resource agents) | Current solution simpler |
+| **Split-brain Protection** | VRRP + Monitor | Quorum + STONITH | Both adequate, current simpler |
+| **Automatic Rejoin** | ✅ pg_rewind | ❌ Manual or complex scripts | Current solution better |
+
+**Conclusion:**
+- Demo 3 menggunakan tools yang purpose-built untuk use case ini
+- DRBD/Pacemaker/Corosync designed untuk bare metal active/passive scenarios
+- Modern containerized HA tidak memerlukan traditional clustering stack
+- Streaming replication > block replication untuk PostgreSQL
+- Application-aware failover > generic resource agents
 
 ---
 
