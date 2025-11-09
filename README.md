@@ -592,21 +592,15 @@ Ketika menggunakan Docker Desktop atau Podman Desktop, container yang di-restart
 - **PostgreSQL**: Menangani perubahan IP secara native (tidak perlu konfigurasi)
 - **Keepalived**: Memerlukan konfigurasi keamanan script yang tepat
 
-**📖 Dokumentasi Lengkap**: [CONTAINER-RUNTIME-NOTES-ID.md](./CONTAINER-RUNTIME-NOTES-ID.md)
+**Solusi yang diterapkan di demo**:
+- Demo 1 & 3: HAProxy menggunakan `resolvers docker` dengan `init-addr libc,none`
+- Demo 1 & 3: Keepalived menggunakan full path `/usr/bin/killall` untuk security
+- Demo 2 & 3: PostgreSQL streaming replication handle perubahan IP secara native
 
-Dokumentasi ini mencakup:
-- ✅ Penjelasan lengkap masalah DHCP/DNS
-- ✅ Analisis per demo dan solusinya
-- ✅ Perbedaan Docker vs Podman
-- ✅ Konfigurasi keamanan Keepalived
-- ✅ Troubleshooting decision tree
-- ✅ Best practices untuk production
-
-**Baca dokumentasi ini jika**:
-- Mengalami masalah backend DOWN setelah container restart
-- Menggunakan Podman (perlu update IP DNS server)
-- Melihat error "SECURITY VIOLATION" di log keepalived
-- Ingin memahami bagaimana setiap komponen menangani perubahan IP
+**Troubleshooting umum**:
+- **Backend DOWN setelah restart**: HAProxy resolver akan re-resolve DNS dalam 10 detik (lihat `hold valid 10s` di konfigurasi)
+- **Keepalived SECURITY VIOLATION**: Pastikan menggunakan full path untuk script commands
+- **Podman DNS issues**: Pastikan `nameserver dns2` di HAProxy resolver mengarah ke gateway subnet yang benar
 
 ---
 
